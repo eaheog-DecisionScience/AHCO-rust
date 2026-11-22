@@ -248,6 +248,7 @@ impl Space {
 struct Ctx<'a> {
     space: &'a Space,
     constraint: Option<&'a Constraint>,
+    metric_weights: &'a [f64],
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -336,7 +337,7 @@ fn effective_scores(values: &[f64], violations: &[f64], mode: ConstraintMode) ->
 }
 
 // ----------------------------------------------------------------------------------------------
-// Surrogate (unchanged random-threshold forest)
+// Random-threshold forest, flattened for evaluation
 // ----------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -350,28 +351,150 @@ enum Tree {
     },
 }
 
-impl Tree {
-    fn predict(&self, row: &[f64]) -> f64 {
-        match self {
-            Self::Leaf(value) => *value,
-            Self::Split {
+struct Forest {
+    flat: FlatForest,
+}
+
+#[derive(Default)]
+struct FlatForest {
+    split_features: Vec<i32>,
+    thresholds: Vec<f64>,
+    left: Vec<i32>,
+    right: Vec<i32>,
+    values: Vec<f64>,
+    roots: Vec<i32>,
+}
+
+impl FlatForest {
+    fn append_tree(&mut self, tree: &Tree) {
+        let root = self.append_node(tree);
+        self.roots.push(root);
+    }
+
+    fn append_node(&mut self, tree: &Tree) -> i32 {
+        let index = self.values.len() as i32;
+        self.split_features.push(-1);
+        self.thresholds.push(0.0);
+        self.left.push(index);
+        self.right.push(index);
+        self.values.push(0.0);
+
+        match tree {
+            Tree::Leaf(value) => self.values[index as usize] = *value,
+            Tree::Split {
                 feature,
                 threshold,
                 left,
                 right,
             } => {
-                if row[*feature] <= *threshold {
-                    left.predict(row)
-                } else {
-                    right.predict(row)
-                }
+                self.split_features[index as usize] = *feature as i32;
+                self.thresholds[index as usize] = *threshold;
+                let left_index = self.append_node(left);
+                let right_index = self.append_node(right);
+                self.left[index as usize] = left_index;
+                self.right[index as usize] = right_index;
             }
         }
+        index
     }
-}
 
-struct Forest {
-    trees: Vec<Tree>,
+    fn predict_scalar(&self, row: &[f64], root: i32) -> f64 {
+        let mut node = root as usize;
+        while self.split_features[node] >= 0 {
+            let feature = self.split_features[node] as usize;
+            node = if row[feature] <= self.thresholds[node] {
+                self.left[node] as usize
+            } else {
+                self.right[node] as usize
+            };
+        }
+        self.values[node]
+    }
+
+    fn mean_std(&self, row: &[f64]) -> (f64, f64) {
+        #[cfg(target_arch = "x86_64")]
+        if self.roots.len() >= 4 && std::is_x86_feature_detected!("avx2") {
+            return unsafe { self.mean_std_avx2(row) };
+        }
+        self.mean_std_scalar(row)
+    }
+
+    fn mean_std_scalar(&self, row: &[f64]) -> (f64, f64) {
+        let mut sum = 0.0;
+        let mut sum_squares = 0.0;
+        for &root in &self.roots {
+            let value = self.predict_scalar(row, root);
+            sum += value;
+            sum_squares += value * value;
+        }
+        let count = self.roots.len() as f64;
+        let mean = sum / count;
+        let variance = (sum_squares / count - mean * mean).max(0.0);
+        (mean, variance.sqrt())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mean_std_avx2(&self, row: &[f64]) -> (f64, f64) {
+        use std::arch::x86_64::{
+            _mm256_add_pd, _mm256_cmp_pd, _mm256_i32gather_pd, _mm256_movemask_pd, _mm256_mul_pd,
+            _mm256_setzero_pd, _mm256_storeu_pd, _mm_blendv_epi8, _mm_cmpeq_epi32,
+            _mm_i32gather_epi32, _mm_loadu_si128, _mm_max_epi32, _mm_movemask_epi8, _mm_set1_epi32,
+            _mm_set_epi32, _mm_setzero_si128, _CMP_GT_OQ,
+        };
+
+        unsafe {
+            let mut sum = _mm256_setzero_pd();
+            let mut sum_squares = _mm256_setzero_pd();
+            let mut start = 0;
+            while start + 4 <= self.roots.len() {
+                let root_vector = _mm_loadu_si128(
+                    self.roots.as_ptr().add(start) as *const std::arch::x86_64::__m128i
+                );
+                let mut nodes = root_vector;
+                for _ in 0..8 {
+                    let features = _mm_i32gather_epi32(self.split_features.as_ptr(), nodes, 4);
+                    if _mm_movemask_epi8(_mm_cmpeq_epi32(features, _mm_set1_epi32(-1))) == 0xffff {
+                        break;
+                    }
+                    let safe_features = _mm_max_epi32(features, _mm_setzero_si128());
+                    let thresholds = _mm256_i32gather_pd(self.thresholds.as_ptr(), nodes, 8);
+                    let feature_values = _mm256_i32gather_pd(row.as_ptr(), safe_features, 8);
+                    let go_right = _mm256_cmp_pd(feature_values, thresholds, _CMP_GT_OQ);
+                    let left = _mm_i32gather_epi32(self.left.as_ptr(), nodes, 4);
+                    let right = _mm_i32gather_epi32(self.right.as_ptr(), nodes, 4);
+                    let mask = _mm256_movemask_pd(go_right);
+                    let lane_mask = _mm_set_epi32(
+                        -((mask >> 3) & 1),
+                        -((mask >> 2) & 1),
+                        -((mask >> 1) & 1),
+                        -(mask & 1),
+                    );
+                    nodes = _mm_blendv_epi8(left, right, lane_mask);
+                }
+                let predictions = _mm256_i32gather_pd(self.values.as_ptr(), nodes, 8);
+                sum = _mm256_add_pd(sum, predictions);
+                sum_squares = _mm256_add_pd(sum_squares, _mm256_mul_pd(predictions, predictions));
+                start += 4;
+            }
+
+            let mut lanes = [0.0; 4];
+            let mut square_lanes = [0.0; 4];
+            _mm256_storeu_pd(lanes.as_mut_ptr(), sum);
+            _mm256_storeu_pd(square_lanes.as_mut_ptr(), sum_squares);
+            let mut total = lanes.iter().sum::<f64>();
+            let mut total_squares = square_lanes.iter().sum::<f64>();
+            for &root in &self.roots[start..] {
+                let value = self.predict_scalar(row, root);
+                total += value;
+                total_squares += value * value;
+            }
+            let count = self.roots.len() as f64;
+            let mean = total / count;
+            let variance = (total_squares / count - mean * mean).max(0.0);
+            (mean, variance.sqrt())
+        }
+    }
 }
 
 impl Forest {
@@ -389,18 +512,15 @@ impl Forest {
         } else if dimensions > 0 {
             importance.fill(1.0 / dimensions as f64);
         }
-        (Self { trees }, importance)
+        let mut flat = FlatForest::default();
+        for tree in &trees {
+            flat.append_tree(tree);
+        }
+        (Self { flat }, importance)
     }
 
     fn mean_std(&self, row: &[f64]) -> (f64, f64) {
-        let predictions: Vec<f64> = self.trees.iter().map(|tree| tree.predict(row)).collect();
-        let mean = predictions.iter().sum::<f64>() / predictions.len() as f64;
-        let variance = predictions
-            .iter()
-            .map(|value| (value - mean).powi(2))
-            .sum::<f64>()
-            / predictions.len() as f64;
-        (mean, variance.sqrt())
+        self.flat.mean_std(row)
     }
 }
 
@@ -532,12 +652,15 @@ where
     let budget = config.budget;
     let mut archive = Archive::new(budget, config.constraint_mode, constraint_ref.is_some());
 
-    // A small grouped bootstrap is needed before score-based hypotheses are useful.
-    let bootstrap = budget.min(6);
-    let design = grouped_design(bootstrap, dimension, &space, constraint_ref, &mut rng);
+    // Reserve most of small budgets for adaptive proposals while retaining enough screening.
+    let bootstrap = bootstrap_size(budget);
+    let (design, design_labels) =
+        grouped_design(bootstrap, dimension, &space, constraint_ref, &mut rng);
     for point in design {
         evaluate_one(&mut archive, &point, constraint_ref, &mut objective)?;
     }
+    let (_group_weights, early_blocks, group_maxima) =
+        score_group_trials(&design_labels, &archive.scores, dimension, &archive.points);
 
     let min_active = dimension.min(3);
     let max_active = dimension.min(config.max_active_dimensions);
@@ -550,6 +673,15 @@ where
         None,
         &mut rng,
     );
+    for feature in 0..dimension {
+        if group_maxima[feature].is_finite() {
+            if maxima[feature].is_finite() {
+                maxima[feature] = 0.5 * maxima[feature] + 0.5 * group_maxima[feature];
+            } else {
+                maxima[feature] = group_maxima[feature];
+            }
+        }
+    }
 
     let strategies = [
         Strategy::Ucb,
@@ -572,15 +704,35 @@ where
     let mut last_fit = 0usize;
     let mut last_relationship_refresh = bootstrap;
     let mut relationship_active = active.clone();
-    let mut hypotheses = Vec::new();
+    let mut hypotheses =
+        proxy_star_hypotheses(&archive.points, &archive.scores, &active, &space, &mut rng);
+    let mut conditioned_means = conditioned_category_means(&archive.points, &active, &space);
     let mut blocks = relationship_blocks(&active, &hypotheses);
+    if blocks.len() < 2 && !early_blocks.is_empty() {
+        for b in &early_blocks {
+            let filtered: Vec<usize> = b.iter().copied().filter(|f| active.contains(f)).collect();
+            if filtered.len() >= 2 && !blocks.contains(&filtered) {
+                blocks.push(filtered);
+            }
+        }
+    }
 
     while archive.points.len() < budget {
         let count = archive.points.len();
         if count.saturating_sub(last_relationship_refresh) >= 3 || relationship_active != active {
             hypotheses =
                 proxy_star_hypotheses(&archive.points, &archive.scores, &active, &space, &mut rng);
+            conditioned_means = conditioned_category_means(&archive.points, &active, &space);
             blocks = relationship_blocks(&active, &hypotheses);
+            if blocks.len() < 2 && !early_blocks.is_empty() {
+                for b in &early_blocks {
+                    let filtered: Vec<usize> =
+                        b.iter().copied().filter(|f| active.contains(f)).collect();
+                    if filtered.len() >= 2 && !blocks.contains(&filtered) {
+                        blocks.push(filtered);
+                    }
+                }
+            }
             relationship_active.clone_from(&active);
             last_relationship_refresh = count;
         }
@@ -592,6 +744,12 @@ where
         let center = center_index
             .map(|index| archive.points[index].clone())
             .unwrap_or_else(|| best.clone());
+        let trust_radii =
+            coordinate_trust_radii(dimension, trust_region, &hypotheses, &conditioned_means);
+        let metric_weights: Vec<f64> = trust_radii
+            .iter()
+            .map(|radius| radius / trust_region)
+            .collect();
         let scores_now = archive.scores.clone();
         let transformed_y = rank_scores(&scores_now);
 
@@ -622,13 +780,14 @@ where
         let ctx = Ctx {
             space: &space,
             constraint: constraint_ref,
+            metric_weights: &metric_weights,
         };
         let candidate = match strategies[selected_strategy] {
             Strategy::Ucb => propose_ucb(
                 &center,
                 &active,
                 fitted,
-                trust_region,
+                &trust_radii,
                 perturb_probability,
                 beta,
                 &ctx,
@@ -641,7 +800,7 @@ where
                 &blocks,
                 &active,
                 fitted,
-                trust_region,
+                &trust_radii,
                 beta,
                 &ctx,
                 &mut rng,
@@ -652,7 +811,7 @@ where
                 &best,
                 &active,
                 fitted,
-                trust_region,
+                &trust_radii,
                 &mut momentum,
                 &ctx,
                 &mut rng,
@@ -663,17 +822,21 @@ where
                 &hypotheses,
                 &active,
                 fitted,
-                trust_region,
+                &trust_radii,
                 &ctx,
                 &mut rng,
             ),
-            Strategy::GroupHypothesis => propose_group_hypothesis(
+            Strategy::GroupHypothesis => propose_piecewise_distributional_simulation(
                 &archive.points,
                 &transformed_y,
                 &best,
-                &space,
-                &group_trials,
-                &group_successes,
+                &center,
+                &active,
+                &maxima,
+                &hypotheses,
+                &conditioned_means,
+                fitted,
+                &trust_radii,
                 &ctx,
                 &mut rng,
             ),
@@ -785,6 +948,10 @@ where
     })
 }
 
+fn bootstrap_size(budget: usize) -> usize {
+    budget.min((budget / 3).clamp(3, 6))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Strategy {
     Ucb,
@@ -824,13 +991,13 @@ fn validate_config(config: &AhcoConfig) -> Result<(), AhcoError> {
 // Designs
 // ----------------------------------------------------------------------------------------------
 
-fn grouped_point(dimension: usize, space: &Space, rng: &mut ChaCha8Rng) -> Vec<f64> {
+fn grouped_point(dimension: usize, space: &Space, rng: &mut ChaCha8Rng) -> (Vec<f64>, Vec<usize>) {
     let normal = Normal::new(0.0, 0.04).expect("positive normal deviation");
     let groups =
         ((dimension as f64).powf(rng.gen_range(0.4..0.9)).round() as usize).clamp(1, dimension);
     let centers: Vec<f64> = (0..groups).map(|_| rng.gen_range(0.05..0.95)).collect();
     let labels: Vec<usize> = (0..dimension).map(|_| rng.gen_range(0..groups)).collect();
-    (0..dimension)
+    let point = (0..dimension)
         .map(|feature| {
             if space.is_cat(feature) {
                 // grouping is meaningless for unordered levels: independent uniform level
@@ -839,7 +1006,8 @@ fn grouped_point(dimension: usize, space: &Space, rng: &mut ChaCha8Rng) -> Vec<f
                 (centers[labels[feature]] + normal.sample(rng)).clamp(0.0, 1.0)
             }
         })
-        .collect()
+        .collect();
+    (point, labels)
 }
 
 fn grouped_design(
@@ -848,26 +1016,183 @@ fn grouped_design(
     space: &Space,
     constraint: Option<&Constraint>,
     rng: &mut ChaCha8Rng,
-) -> Vec<Vec<f64>> {
+) -> (Vec<Vec<f64>>, Vec<Vec<usize>>) {
     let mut design = Vec::with_capacity(count);
+    let mut all_labels = Vec::with_capacity(count);
+    let metric_weights = vec![1.0; dimension];
+    let projection_features: Vec<usize> = (0..dimension).collect();
     for _ in 0..count {
-        let mut best: Option<Vec<f64>> = None;
-        let mut best_violation = f64::INFINITY;
-        for _ in 0..40 {
-            let mut point = grouped_point(dimension, space, rng);
-            space.snap(&mut point);
-            let violation = constraint.map_or(0.0, |c| c.violation(&point));
-            if best.is_none() || violation < best_violation {
-                best_violation = violation;
-                best = Some(point);
+        let (mut point, labels) = grouped_point(dimension, space, rng);
+        space.snap(&mut point);
+        project_feasible(
+            &mut point,
+            space,
+            constraint,
+            &projection_features,
+            &metric_weights,
+        );
+        design.push(point);
+        all_labels.push(labels);
+    }
+    (design, all_labels)
+}
+
+fn project_feasible(
+    point: &mut [f64],
+    space: &Space,
+    constraint: Option<&Constraint>,
+    features: &[usize],
+    metric_weights: &[f64],
+) -> f64 {
+    let Some(constraint) = constraint else {
+        return 0.0;
+    };
+    const FINITE_DIFFERENCE_STEP: f64 = 1.0e-4;
+    let mut violation = constraint.violation(point);
+
+    let mut stalled = false;
+    for (phase_steps, max_step) in [(1, 0.5), (11, 0.25)] {
+        for _ in 0..phase_steps {
+            if violation <= 1.0e-10 || !violation.is_finite() {
+                break;
             }
-            if violation <= 0.0 {
+            let mut gradient = vec![0.0; point.len()];
+            for &feature in features {
+                if space.is_cat(feature) {
+                    continue;
+                }
+                let original = point[feature];
+                let low = (original - FINITE_DIFFERENCE_STEP).max(0.0);
+                let high = (original + FINITE_DIFFERENCE_STEP).min(1.0);
+                if high - low <= f64::EPSILON {
+                    continue;
+                }
+                point[feature] = high;
+                let high_violation = constraint.violation(point);
+                point[feature] = low;
+                let low_violation = constraint.violation(point);
+                point[feature] = original;
+                if high_violation.is_finite() && low_violation.is_finite() {
+                    gradient[feature] = (high_violation - low_violation) / (high - low);
+                }
+            }
+
+            let mut denominator = 0.0;
+            let mut largest_step = 0.0f64;
+            for &feature in features {
+                let weight = metric_weights.get(feature).copied().unwrap_or(1.0).max(1.0);
+                let component = weight * gradient[feature];
+                denominator += component * component;
+                largest_step = largest_step.max((violation * weight * component).abs());
+            }
+            if denominator <= 1.0e-16 {
+                stalled = true;
+                break;
+            }
+
+            let step_scale = (max_step / largest_step.max(1.0e-12)).min(1.0);
+            let original = point.to_vec();
+            let mut accepted = false;
+            for backtrack in 0..6 {
+                let alpha = step_scale * 0.5f64.powi(backtrack);
+                for &feature in features {
+                    let weight = metric_weights.get(feature).copied().unwrap_or(1.0).max(1.0);
+                    let component = weight * gradient[feature];
+                    point[feature] = (original[feature]
+                        - alpha * violation * weight * component / denominator)
+                        .clamp(0.0, 1.0);
+                }
+                space.snap(point);
+                let projected_violation = constraint.violation(point);
+                if projected_violation < violation {
+                    violation = projected_violation;
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
+                point.copy_from_slice(&original);
+                stalled = true;
                 break;
             }
         }
-        design.push(best.expect("at least one design draw"));
+        if stalled {
+            break;
+        }
     }
-    design
+
+    constraint.violation(point)
+}
+
+fn score_group_trials(
+    design_labels: &[Vec<usize>],
+    scores: &[f64],
+    dimension: usize,
+    points: &[Vec<f64>],
+) -> (Vec<f64>, Vec<Vec<usize>>, Vec<f64>) {
+    let ranks = rank_scores(scores);
+    let mut group_dim_weights = vec![1.0; dimension];
+    let mut pair_cooccur_score = vec![0.0; dimension * dimension];
+    let mut dim_sum_rank = vec![0.0; dimension];
+    let mut dim_sum_pos = vec![0.0; dimension];
+    let mut dim_weight_sum = vec![0.0; dimension];
+
+    for (trial, labels) in design_labels.iter().enumerate() {
+        let rank = ranks[trial];
+        for i in 0..dimension {
+            dim_sum_rank[i] += rank;
+            if rank > 0.0 {
+                dim_sum_pos[i] += rank * points[trial][i];
+                dim_weight_sum[i] += rank;
+            }
+            for j in (i + 1)..dimension {
+                if labels[i] == labels[j] {
+                    pair_cooccur_score[i * dimension + j] += rank;
+                    pair_cooccur_score[j * dimension + i] += rank;
+                }
+            }
+        }
+    }
+
+    for i in 0..dimension {
+        let normalized_rank =
+            (dim_sum_rank[i] / design_labels.len().max(1) as f64).clamp(-1.0, 1.0);
+        group_dim_weights[i] = 1.0 + normalized_rank;
+    }
+
+    let mut group_maxima = vec![f64::NAN; dimension];
+    for i in 0..dimension {
+        if dim_weight_sum[i] > 1.0e-6 {
+            group_maxima[i] = (dim_sum_pos[i] / dim_weight_sum[i]).clamp(0.0, 1.0);
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..dimension).collect();
+    for i in 0..dimension {
+        for j in (i + 1)..dimension {
+            if pair_cooccur_score[i * dimension + j] > 0.20 {
+                union(&mut parent, i, j);
+            }
+        }
+    }
+    let mut roots: Vec<usize> = Vec::new();
+    for i in 0..dimension {
+        let r = find(&mut parent, i);
+        if !roots.contains(&r) {
+            roots.push(r);
+        }
+    }
+    let mut stable_blocks: Vec<Vec<usize>> = Vec::new();
+    for r in roots {
+        let members: Vec<usize> = (0..dimension)
+            .filter(|&i| find(&mut parent, i) == r)
+            .collect();
+        if members.len() >= 2 {
+            stable_blocks.push(members);
+        }
+    }
+
+    (group_dim_weights, stable_blocks, group_maxima)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1133,6 +1458,112 @@ struct ProxyHypothesis {
     direction: i8,
     confidence: f64,
     mediator: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct ConditionedMeans {
+    category: usize,
+    continuous: usize,
+    means: Vec<f64>,
+    counts: Vec<usize>,
+}
+
+fn conditioned_category_means(
+    points: &[Vec<f64>],
+    active: &[usize],
+    space: &Space,
+) -> Vec<ConditionedMeans> {
+    let categories: Vec<usize> = active
+        .iter()
+        .copied()
+        .filter(|&feature| space.is_cat(feature))
+        .collect();
+    let continuous: Vec<usize> = active
+        .iter()
+        .copied()
+        .filter(|&feature| !space.is_cat(feature))
+        .collect();
+    let mut result = Vec::with_capacity(categories.len() * continuous.len());
+    for category in categories {
+        let levels = space.levels[category];
+        for &feature in &continuous {
+            let mut means = vec![0.0; levels];
+            let mut counts = vec![0usize; levels];
+            for point in points {
+                let level = space.level(category, point[category]);
+                means[level] += point[feature];
+                counts[level] += 1;
+            }
+            for level in 0..levels {
+                if counts[level] > 0 {
+                    means[level] /= counts[level] as f64;
+                }
+            }
+            result.push(ConditionedMeans {
+                category,
+                continuous: feature,
+                means,
+                counts,
+            });
+        }
+    }
+    result
+}
+
+fn switched_category_mean(
+    conditioned: &[ConditionedMeans],
+    continuous: usize,
+    anchor: &[f64],
+    candidate: &[f64],
+    space: &Space,
+) -> Option<f64> {
+    let mut weighted_sum = 0.0;
+    let mut total_weight = 0usize;
+    for means in conditioned
+        .iter()
+        .filter(|means| means.continuous == continuous)
+    {
+        let level = space.level(means.category, candidate[means.category]);
+        let anchor_level = space.level(means.category, anchor[means.category]);
+        let count = means.counts[level];
+        if level != anchor_level && count >= 2 {
+            weighted_sum += means.means[level] * count as f64;
+            total_weight += count;
+        }
+    }
+    (total_weight > 0).then_some(weighted_sum / total_weight as f64)
+}
+
+fn coordinate_trust_radii(
+    dimension: usize,
+    trust_region: f64,
+    hypotheses: &[ProxyHypothesis],
+    conditioned: &[ConditionedMeans],
+) -> Vec<f64> {
+    let mut coupling_sum = vec![0.0; dimension];
+    for hypothesis in hypotheses {
+        let strength = hypothesis.confidence.clamp(0.0, 1.0);
+        coupling_sum[hypothesis.left] += strength;
+        coupling_sum[hypothesis.right] += strength;
+    }
+    for relation in conditioned {
+        let observed: Vec<f64> = relation
+            .means
+            .iter()
+            .zip(&relation.counts)
+            .filter_map(|(&value, &count)| (count >= 2).then_some(value))
+            .collect();
+        if observed.len() >= 2 {
+            let range = observed.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - observed.iter().copied().fold(f64::INFINITY, f64::min);
+            let strength = range.clamp(0.0, 1.0);
+            coupling_sum[relation.category] += strength;
+            coupling_sum[relation.continuous] += strength;
+        }
+    }
+    (0..dimension)
+        .map(|feature| trust_region * (1.0 + 0.5 * coupling_sum[feature]))
+        .collect()
 }
 
 fn proxy_star_hypotheses(
@@ -1408,6 +1839,153 @@ fn propose_group_hypothesis(
     pick_best(candidates, &model, &group, 1.4, ctx)
 }
 
+fn propose_piecewise_distributional_simulation(
+    points: &[Vec<f64>],
+    transformed_y: &[f64],
+    best: &[f64],
+    center: &[f64],
+    active: &[usize],
+    maxima: &[f64],
+    hypotheses: &[ProxyHypothesis],
+    conditioned_means: &[ConditionedMeans],
+    model: &Forest,
+    trust_radii: &[f64],
+    ctx: &Ctx,
+    rng: &mut ChaCha8Rng,
+) -> Vec<f64> {
+    let space = ctx.space;
+    let dimension = space.levels.len();
+
+    // 1. Piecewise Region Anchor: either best (70%) or center / top elite (30%)
+    let anchor = if rng.gen_bool(0.70) { best } else { center };
+
+    // 2. Local Neighbors and Pseudo-Gradients in this Piecewise Region
+    let mut neighbors: Vec<(f64, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(index, point)| {
+            let distance = active
+                .iter()
+                .map(|&feature| (point[feature] - anchor[feature]).powi(2))
+                .sum::<f64>();
+            (distance, index)
+        })
+        .collect();
+    neighbors.sort_by(|left, right| left.0.total_cmp(&right.0));
+    neighbors.truncate(points.len().min(4 * active.len() + 8));
+
+    let mut gradient = vec![0.0; dimension];
+    let mut grad_noise = vec![0.0; dimension];
+    for &feature in active {
+        if space.is_cat(feature) {
+            continue;
+        }
+        let x: Vec<f64> = neighbors
+            .iter()
+            .map(|&(_, index)| points[index][feature] - anchor[feature])
+            .collect();
+        let y: Vec<f64> = neighbors
+            .iter()
+            .map(|&(_, index)| transformed_y[index])
+            .collect();
+        let cov = covariance(&x, &y);
+        let var_x = variance(&x) + 1.0e-4;
+        let slope = cov / var_x;
+        gradient[feature] = slope;
+        let var_y = variance(&y);
+        grad_noise[feature] = (var_y - cov * slope).max(0.0).sqrt();
+    }
+
+    // 3. Construct Local Piecewise Proxy Star X*_local
+    let mut local_star = anchor.to_vec();
+    for &feature in active {
+        if !space.is_cat(feature) {
+            let step = trust_radii[feature] * gradient[feature].clamp(-1.0, 1.0);
+            local_star[feature] = (anchor[feature] + step).clamp(0.0, 1.0);
+        }
+    }
+    // Enforce signed relational constraints (proportional vs. inverse) in local star
+    for hyp in hypotheses {
+        if hyp.confidence >= 0.20 && active.contains(&hyp.left) && active.contains(&hyp.right) {
+            let left_step = local_star[hyp.left] - anchor[hyp.left];
+            if left_step.abs() > 1.0e-6 {
+                // If proportional (direction == 1), right moves in same sign;
+                // If inverse (direction == -1), right moves in opposite sign
+                let target_right_step =
+                    left_step.signum() * (hyp.direction as f64) * left_step.abs();
+                local_star[hyp.right] = (anchor[hyp.right] + target_right_step).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    // 4. Construct Global Proxy Star X*_global
+    let mut global_star = best.to_vec();
+    for i in 0..dimension {
+        if maxima[i].is_finite() {
+            global_star[i] = maxima[i];
+        }
+    }
+
+    // 5. In-Silico Fast Simulation Pool
+    let normal = Normal::new(0.0, 0.25).expect("positive deviation");
+    let mut candidates = Vec::with_capacity(192);
+    for _ in 0..192 {
+        let mut candidate = anchor.to_vec();
+        let blend = rng.gen_range(0.25..0.75);
+
+        for &feature in active.iter().filter(|&&feature| space.is_cat(feature)) {
+            candidate[feature] = if rng.gen_bool(0.60) {
+                global_star[feature]
+            } else {
+                space.random_level(feature, rng)
+            };
+        }
+        for &feature in active.iter().filter(|&&feature| !space.is_cat(feature)) {
+            let mut blended_star =
+                blend * local_star[feature] + (1.0 - blend) * global_star[feature];
+            if let Some(conditioned) =
+                switched_category_mean(conditioned_means, feature, anchor, &candidate, space)
+            {
+                blended_star = 0.5 * blended_star + 0.5 * conditioned;
+            }
+            // Check influence-specific noise: if gradient noise is high and slope is weak, rule it out.
+            let is_noisy = grad_noise[feature] > 0.45 && gradient[feature].abs() < 0.20;
+            let perturbation = if is_noisy && rng.gen_bool(0.50) {
+                0.0
+            } else {
+                normal.sample(rng) * trust_radii[feature]
+            };
+            candidate[feature] = (blended_star + perturbation).clamp(0.0, 1.0);
+        }
+
+        // Relational consistency during candidate perturbation
+        for hyp in hypotheses {
+            if hyp.confidence >= 0.25 && active.contains(&hyp.left) && active.contains(&hyp.right) {
+                let d_left = candidate[hyp.left] - anchor[hyp.left];
+                let d_right = candidate[hyp.right] - anchor[hyp.right];
+                if d_left * d_right * (hyp.direction as f64) < 0.0 {
+                    candidate[hyp.right] = (anchor[hyp.right]
+                        + (hyp.direction as f64) * d_left.signum() * d_right.abs())
+                    .clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        // Inactive dimensions: use global proxy star with 70% probability
+        for feature in 0..dimension {
+            if !active.contains(&feature) {
+                if maxima[feature].is_finite() && rng.gen_bool(0.70) {
+                    candidate[feature] = maxima[feature];
+                }
+            }
+        }
+
+        candidates.push(candidate);
+    }
+
+    pick_best(candidates, model, active, 1.4, ctx)
+}
+
 fn find(parent: &mut [usize], item: usize) -> usize {
     if parent[item] != item {
         let root = find(parent, parent[item]);
@@ -1428,11 +2006,20 @@ fn union(parent: &mut [usize], left: usize, right: usize) {
 // Proposals
 // ----------------------------------------------------------------------------------------------
 
-/// Keep only constraint-satisfying candidates; if none satisfy, keep the least-violating ones.
-fn filter_feasible(candidates: Vec<Vec<f64>>, constraint: Option<&Constraint>) -> Vec<Vec<f64>> {
-    let Some(constraint) = constraint else {
+/// Project candidates toward feasibility; retain the least-violating pool if projection fails.
+fn filter_feasible(mut candidates: Vec<Vec<f64>>, features: &[usize], ctx: &Ctx) -> Vec<Vec<f64>> {
+    let Some(constraint) = ctx.constraint else {
         return candidates;
     };
+    for candidate in &mut candidates {
+        project_feasible(
+            candidate,
+            ctx.space,
+            Some(constraint),
+            features,
+            ctx.metric_weights,
+        );
+    }
     let violations: Vec<f64> = candidates
         .iter()
         .map(|candidate| constraint.violation(candidate))
@@ -1461,7 +2048,7 @@ fn pick_best(
     candidates
         .iter_mut()
         .for_each(|candidate| ctx.space.snap(candidate));
-    let candidates = filter_feasible(candidates, ctx.constraint);
+    let candidates = filter_feasible(candidates, active, ctx);
     candidates
         .into_iter()
         .map(|candidate| (acquisition(model, &candidate, active, beta, ctx), candidate))
@@ -1474,7 +2061,7 @@ fn propose_ucb(
     center: &[f64],
     active: &[usize],
     model: &Forest,
-    trust_region: f64,
+    trust_radii: &[f64],
     perturb_probability: f64,
     beta: f64,
     ctx: &Ctx,
@@ -1490,8 +2077,8 @@ fn propose_ucb(
                 if space.is_cat(feature) {
                     candidate[feature] = space.random_level(feature, rng);
                 } else {
-                    let low = (center[feature] - trust_region / 2.0).clamp(0.0, 1.0);
-                    let high = (center[feature] + trust_region / 2.0).clamp(0.0, 1.0);
+                    let low = (center[feature] - trust_radii[feature] / 2.0).clamp(0.0, 1.0);
+                    let high = (center[feature] + trust_radii[feature] / 2.0).clamp(0.0, 1.0);
                     candidate[feature] = if high > low {
                         rng.gen_range(low..high)
                     } else {
@@ -1512,7 +2099,7 @@ fn propose_block(
     blocks: &[Vec<usize>],
     active: &[usize],
     model: &Forest,
-    trust_region: f64,
+    trust_radii: &[f64],
     beta: f64,
     ctx: &Ctx,
     rng: &mut ChaCha8Rng,
@@ -1523,7 +2110,6 @@ fn propose_block(
     let mut elite: Vec<usize> = (0..scores.len()).collect();
     elite.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
     elite.truncate(scores.len().min(12));
-    let scale = (2.0 * trust_region).min(1.0);
     let normal = Normal::new(0.0, 0.20).expect("positive deviation");
     for _ in 0..250 {
         let mut candidate = center.to_vec();
@@ -1536,7 +2122,9 @@ fn propose_block(
                     space.random_level(feature, rng)
                 };
             } else {
-                candidate[feature] = (source[feature] + normal.sample(rng) * scale).clamp(0.0, 1.0);
+                candidate[feature] = (source[feature]
+                    + normal.sample(rng) * (2.0 * trust_radii[feature]).min(1.0))
+                .clamp(0.0, 1.0);
             }
         }
         candidates.push(candidate);
@@ -1550,7 +2138,7 @@ fn propose_direction(
     best: &[f64],
     active: &[usize],
     model: &Forest,
-    trust_region: f64,
+    trust_radii: &[f64],
     momentum: &mut [f64],
     ctx: &Ctx,
     rng: &mut ChaCha8Rng,
@@ -1602,13 +2190,13 @@ fn propose_direction(
         for (index, &feature) in active.iter().enumerate() {
             if !space.is_cat(feature) {
                 candidate[feature] =
-                    (best[feature] + step * trust_region * gradient[index]).clamp(0.0, 1.0);
+                    (best[feature] + step * trust_radii[feature] * gradient[index]).clamp(0.0, 1.0);
             }
         }
         space.snap(&mut candidate);
         candidates.push(candidate);
     }
-    let candidates = filter_feasible(candidates, ctx.constraint);
+    let candidates = filter_feasible(candidates, active, ctx);
     let mut best_candidate = best.to_vec();
     let mut best_prediction = f64::NEG_INFINITY;
     for candidate in candidates {
@@ -1635,27 +2223,25 @@ fn propose_inactive(
     let mut group = inactive.to_vec();
     group.shuffle(rng);
     group.truncate(group_size);
-    let mut use_model =
-        group.iter().any(|&feature| maxima[feature].is_finite()) && rng.gen_bool(0.6);
+    let use_model = group.iter().any(|&feature| maxima[feature].is_finite()) && rng.gen_bool(0.6);
     let mut candidate = best.to_vec();
-    for _ in 0..10 {
-        candidate = best.to_vec();
-        for &feature in &group {
-            candidate[feature] = if use_model && maxima[feature].is_finite() {
-                maxima[feature]
-            } else if space.is_cat(feature) {
-                space.random_level(feature, rng)
-            } else {
-                rng.gen_range(0.05..0.95)
-            };
-        }
-        space.snap(&mut candidate);
-        let violation = ctx.constraint.map_or(0.0, |c| c.violation(&candidate));
-        if violation <= 0.0 {
-            break;
-        }
-        use_model = false; // retry with random values if the model-guided one is infeasible
+    for &feature in &group {
+        candidate[feature] = if use_model && maxima[feature].is_finite() {
+            maxima[feature]
+        } else if space.is_cat(feature) {
+            space.random_level(feature, rng)
+        } else {
+            rng.gen_range(0.05..0.95)
+        };
     }
+    space.snap(&mut candidate);
+    project_feasible(
+        &mut candidate,
+        space,
+        ctx.constraint,
+        &group,
+        ctx.metric_weights,
+    );
     candidate
 }
 
@@ -1664,7 +2250,7 @@ fn propose_proxy_star(
     hypotheses: &[ProxyHypothesis],
     active: &[usize],
     model: &Forest,
-    trust_region: f64,
+    trust_radii: &[f64],
     ctx: &Ctx,
     rng: &mut ChaCha8Rng,
 ) -> Vec<f64> {
@@ -1686,15 +2272,17 @@ fn propose_proxy_star(
     for _ in 0..64 {
         let mut candidate = best.to_vec();
         let sign = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
-        let distance = rng.gen_range(0.1..=1.0) * trust_region;
-        let left_distance = distance * rng.gen_range(0.5..1.5);
-        let right_distance = distance * rng.gen_range(0.5..1.5);
+        let left_distance =
+            rng.gen_range(0.1..=1.0) * trust_radii[selected.left] * rng.gen_range(0.5..1.5);
+        let right_distance =
+            rng.gen_range(0.1..=1.0) * trust_radii[selected.right] * rng.gen_range(0.5..1.5);
         candidate[selected.left] = (best[selected.left] + sign * left_distance).clamp(0.0, 1.0);
         candidate[selected.right] = (best[selected.right]
             + sign * selected.direction as f64 * right_distance)
             .clamp(0.0, 1.0);
         if let Some(mediator) = selected.mediator {
-            let mediator_distance = distance * rng.gen_range(0.5..1.5);
+            let mediator_distance =
+                rng.gen_range(0.1..=1.0) * trust_radii[mediator] * rng.gen_range(0.5..1.5);
             candidate[mediator] =
                 (best[mediator] + rng.gen_range(-1.0..1.0) * mediator_distance).clamp(0.0, 1.0);
         }
@@ -1885,9 +2473,11 @@ mod python {
 #[cfg(test)]
 mod tests {
     use super::{
-        correlation, correlation_at_indices, correlation_coordinate_at_indices, eta,
-        eta_at_indices, group_dimension_weights, optimize, optimize_eval, proxy_star_hypotheses,
-        sample_group_size, AhcoConfig, AhcoError, ConstraintMode, Evaluation, ParamKind, Space,
+        bootstrap_size, conditioned_category_means, coordinate_trust_radii, correlation,
+        correlation_at_indices, correlation_coordinate_at_indices, eta, eta_at_indices,
+        group_dimension_weights, optimize, optimize_eval, project_feasible, proxy_star_hypotheses,
+        sample_group_size, switched_category_mean, AhcoConfig, AhcoError, Constraint,
+        ConstraintMode, Evaluation, Forest, ParamKind, ProxyHypothesis, Space,
     };
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
@@ -1940,6 +2530,86 @@ mod tests {
         assert!(sizes.iter().any(|&size| size >= 128));
         assert!(sizes.contains(&500));
         assert!(sizes.contains(&1_000));
+    }
+
+    #[test]
+    fn bootstrap_size_scales_with_budget_and_never_exceeds_it() {
+        assert_eq!(bootstrap_size(1), 1);
+        assert_eq!(bootstrap_size(2), 2);
+        assert_eq!(bootstrap_size(12), 4);
+        assert_eq!(bootstrap_size(18), 6);
+        assert_eq!(bootstrap_size(100), 6);
+    }
+
+    #[test]
+    fn trust_radii_expand_along_coupled_dimensions() {
+        let hypotheses = [ProxyHypothesis {
+            left: 0,
+            right: 1,
+            direction: 1,
+            confidence: 0.8,
+            mediator: None,
+        }];
+        let radii = coordinate_trust_radii(3, 0.2, &hypotheses, &[]);
+
+        assert!((radii[0] - 0.28).abs() < 1.0e-12);
+        assert!((radii[1] - 0.28).abs() < 1.0e-12);
+        assert!((radii[2] - 0.2).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn categorical_switch_uses_conditioned_continuous_means() {
+        let points = vec![
+            vec![0.25, 0.2],
+            vec![0.25, 0.4],
+            vec![0.75, 0.8],
+            vec![0.75, 1.0],
+        ];
+        let space = Space { levels: vec![2, 0] };
+        let conditioned = conditioned_category_means(&points, &[0, 1], &space);
+        let anchor = [0.25, 0.3];
+        let candidate = [0.75, 0.3];
+
+        assert_eq!(conditioned.len(), 1);
+        assert_eq!(conditioned[0].counts, [2, 2]);
+        let target = switched_category_mean(&conditioned, 1, &anchor, &candidate, &space).unwrap();
+        assert!((target - 0.9).abs() < 1.0e-12);
+
+        let radii = coordinate_trust_radii(2, 0.2, &[], &conditioned);
+        assert!((radii[0] - 0.26).abs() < 1.0e-12);
+        assert!((radii[1] - 0.26).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn known_constraint_projects_infeasible_candidates_without_objective_trials() {
+        let space = Space { levels: vec![0, 0] };
+        let constraint = Constraint::new(|point| point[0] + point[1] - 1.0);
+        let mut point = [0.9, 0.9];
+        let violation =
+            project_feasible(&mut point, &space, Some(&constraint), &[0, 1], &[1.0, 1.0]);
+
+        assert!(violation <= 1.0e-10);
+        assert!(point[0] + point[1] <= 1.0 + 1.0e-10);
+    }
+
+    #[test]
+    fn flattened_forest_predictions_match_scalar_reference() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2042);
+        let points: Vec<Vec<f64>> = (0..80)
+            .map(|_| (0..6).map(|_| rng.gen()).collect())
+            .collect();
+        let targets: Vec<f64> = points
+            .iter()
+            .map(|point| point[0] * point[1] - point[2] + point[4].powi(2))
+            .collect();
+        let forest = Forest::fit(&points, &targets, &mut rng, 45).0;
+
+        for point in points.iter().take(12) {
+            let (simd_mean, simd_std) = forest.mean_std(point);
+            let (scalar_mean, scalar_std) = forest.flat.mean_std_scalar(point);
+            assert!((simd_mean - scalar_mean).abs() < 1.0e-12);
+            assert!((simd_std - scalar_std).abs() < 1.0e-12);
+        }
     }
 
     #[test]

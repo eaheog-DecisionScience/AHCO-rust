@@ -59,6 +59,22 @@ scale-dependent penalty. The default execution model is strictly sequential.
 
 The crate is dual-licensed under MIT or Apache-2.0.
 
+### Adaptive search details
+
+The screening bootstrap scales with the evaluation budget:
+`min(budget, max(3, min(6, floor(budget / 3))))`. For example, a budget of 12
+uses 4 screening evaluations and leaves 8 for adaptive proposals. Proposal
+step sizes are scaled per coordinate using estimated relational coupling.
+For mixed real/categorical searches, category-conditioned continuous means
+adjust real-valued proxy proposals when a category changes.
+
+Known constraints use a finite-difference projection over the coordinates a
+proposal can change before falling back to least-violating candidates. This
+uses additional calls to the known-constraint function, but does not consume
+objective evaluations; constraint functions should therefore be side-effect
+free. The randomized forest is stored in flattened arrays and uses runtime
+AVX2 evaluation where supported, with a portable scalar fallback.
+
 ## Python
 
 Install the extension from this source directory with `pip install .` (a Rust
