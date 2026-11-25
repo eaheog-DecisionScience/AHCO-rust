@@ -77,8 +77,25 @@ AVX2 evaluation where supported, with a portable scalar fallback.
 
 ## Python
 
-Install the extension from this source directory with `pip install .` (a Rust
-toolchain is required to build it):
+Install the PyPI package:
+
+```bash
+pip install --upgrade ahco-rust
+```
+
+Release 0.1.4 provides CPython 3.8+ compatible ABI wheels for Linux x86-64,
+Windows x86-64, and macOS x86-64/Apple Silicon. A source distribution is also
+published for platforms without a matching wheel; building from source requires
+a Rust toolchain.
+
+Google Colab can install it directly:
+
+```python
+!pip install --upgrade ahco-rust
+```
+
+To build or install the extension from this source directory, run
+`pip install .` (a Rust toolchain is required):
 
 ```python
 from ahco_rust import run_ahco3
