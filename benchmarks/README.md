@@ -25,6 +25,20 @@ python -m pip install -e .
 python benchmarks\run_benchmarks.py --dimension 97 --budget 40 --repetitions 20 --output benchmarks\results\main-97d-40eval-20seeds-final
 ```
 
+To reproduce the California Housing MLP task from `AHCO_RUST.ipynb` and
+compare its 100-coordinate representation with an equivalent 9-dimensional
+effective parameterization:
+
+```powershell
+python benchmarks\run_california_mlp.py --budget 20 --seeds 42 --output benchmarks\results\california-mlp-local
+```
+
+The script records total wall time separately from objective-evaluation time.
+By default, the three CV folds run sequentially. Use `--cv-jobs 3` to evaluate
+them concurrently with threads; this setting applies equally to every
+optimizer and preserves the objective score. A single seed is for diagnosis
+only; use multiple seeds to compare optimizer quality.
+
 Dimension 97 is needed to include the neural-network task; the synthetic
 tasks in this run are then also 97-dimensional. To run all analytic tasks at
 100 dimensions, omit the diabetes task:

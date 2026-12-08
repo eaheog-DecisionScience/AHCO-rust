@@ -1,0 +1,19 @@
+{
+  "objective": "Notebook California Housing MLP: first 400 rows, standardized features, 5 hidden layers, max_iter=100, random_state=42, 3-fold negative MAE",
+  "raw_dimension": 100,
+  "effective_dimension": 9,
+  "budget": 20,
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "dataset_sha256": "cc539ebd4d2275499675f424dca04dcc25857b927b4206be6939eed972059831",
+  "ahco_rust": "0.1.5",
+  "python": "3.11.0 (main, Oct 24 2022, 18:26:48) [MSC v.1933 64 bit (AMD64)]",
+  "platform": "Windows-10-10.0.26200-SP0",
+  "numpy": "1.26.4",
+  "scikit_learn": "1.6.0",
+  "optimizer_source_sha256": "380fe8111cfd834dbc67f3dcdc6c7df66831b6cf8cab23bf518f1d04ac45b49f",
+  "note": "The 100 coordinates affect only 9 independent controls. Effective-space results are an exact reparameterization of the same objective."
+}
